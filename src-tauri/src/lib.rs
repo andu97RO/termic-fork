@@ -4410,6 +4410,355 @@ async fn workspace_discard(id: String, dir_name: String, paths: Vec<String>) -> 
     .map_err(|e| e.to_string())?
 }
 
+// ───────────────────────────── GitHub PR (gh CLI) ─────────────────────────────
+
+fn gh(args: &[&str], cwd: &Path) -> Result<String> {
+    let mut cmd = Command::new("gh");
+    cmd.args(args).current_dir(cwd);
+    cmd.env("PATH", shell_env::resolved_path());
+    for (k, v) in shell_env::login_env() {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().with_context(|| format!("gh {:?}", args))?;
+    if !out.status.success() {
+        return Err(anyhow!("gh {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Parse `owner/repo` from a git remote URL (HTTPS, SSH, or token-embedded HTTPS).
+fn parse_github_remote(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    // git@github.com:owner/repo.git
+    if let Some(rest) = url.strip_prefix("git@") {
+        if let Some(colon) = rest.find(':') {
+            let path = &rest[colon + 1..];
+            return trim_repo_suffix(path);
+        }
+    }
+    // https://github.com/owner/repo(.git) or https://host/owner/repo
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let without_scheme = url.split("://").nth(1)?;
+        let path = without_scheme.split('@').last()?;
+        let path = path.split('/').skip(1).collect::<Vec<_>>().join("/");
+        return trim_repo_suffix(&path);
+    }
+    // ssh://git@github.com/owner/repo.git
+    if let Some(path) = url.strip_prefix("ssh://") {
+        let path = path.split('/').skip(1).collect::<Vec<_>>().join("/");
+        return trim_repo_suffix(&path);
+    }
+    None
+}
+
+fn trim_repo_suffix(path: &str) -> Option<String> {
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    if path.contains('/') && !path.starts_with('/') {
+        Some(path.to_string())
+    } else {
+        None
+    }
+}
+
+fn gh_repo_slug(repo: &Path) -> Result<String> {
+    let remote = detect_default_remote(repo);
+    let url = git(&["remote", "get-url", &remote], repo)?;
+    parse_github_remote(url.trim())
+        .ok_or_else(|| format!("remote '{remote}' is not a GitHub URL: {}", url.trim()))
+}
+
+fn gh_err_code(err: &str) -> Option<&'static str> {
+    let lower = err.to_lowercase();
+    if lower.contains("executable file not found") || lower.contains("no such file") && lower.contains("gh") {
+        return Some("gh_not_found");
+    }
+    if lower.contains("not logged into") || lower.contains("auth") && lower.contains("login") {
+        return Some("gh_not_authenticated");
+    }
+    if lower.contains("no pull requests found") {
+        return Some("no_pr");
+    }
+    if lower.contains("no checks reported") {
+        return Some("no_checks");
+    }
+    None
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GhAvailability {
+    pub installed: bool,
+    pub authenticated: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct PRChecksSummary {
+    pub pass: usize,
+    pub fail: usize,
+    pub pending: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct PullRequestStatus {
+    pub found: bool,
+    pub branch: String,
+    pub number: Option<u64>,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub state: Option<String>,
+    pub is_draft: Option<bool>,
+    pub mergeable: Option<String>,
+    pub merge_state_status: Option<String>,
+    pub review_decision: Option<String>,
+    pub head_ref_name: Option<String>,
+    pub base_ref_name: Option<String>,
+    pub checks_summary: Option<PRChecksSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PRCheck {
+    pub name: String,
+    pub state: String,
+    pub bucket: String,
+    pub link: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhPrViewJson {
+    number: u64,
+    title: String,
+    url: String,
+    state: String,
+    #[serde(rename = "isDraft")]
+    is_draft: bool,
+    mergeable: String,
+    #[serde(rename = "mergeStateStatus")]
+    merge_state_status: String,
+    #[serde(rename = "reviewDecision", default)]
+    review_decision: String,
+    #[serde(rename = "headRefName")]
+    head_ref_name: String,
+    #[serde(rename = "baseRefName")]
+    base_ref_name: String,
+}
+
+#[derive(Deserialize)]
+struct GhCheckJson {
+    name: String,
+    state: String,
+    bucket: String,
+    link: String,
+    #[serde(default)]
+    workflow: String,
+    #[serde(rename = "startedAt", default)]
+    started_at: String,
+    #[serde(rename = "completedAt", default)]
+    completed_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MergeStrategy {
+    Squash,
+    Rebase,
+    Merge,
+}
+
+#[tauri::command]
+async fn gh_available() -> Result<GhAvailability, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut cmd = Command::new("gh");
+        cmd.arg("--version");
+        cmd.env("PATH", shell_env::resolved_path());
+        let version_ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
+        if !version_ok {
+            return Ok(GhAvailability {
+                installed: false,
+                authenticated: false,
+                message: "GitHub CLI (gh) is not installed.".into(),
+            });
+        }
+        let mut auth = Command::new("gh");
+        auth.args(["auth", "status"]);
+        auth.env("PATH", shell_env::resolved_path());
+        for (k, v) in shell_env::login_env() {
+            auth.env(k, v);
+        }
+        let auth_out = auth.output().map_err(|e| e.to_string())?;
+        let authenticated = auth_out.status.success();
+        let message = if authenticated {
+            String::from_utf8_lossy(&auth_out.stderr)
+                .lines()
+                .find(|l| l.contains("Logged in"))
+                .unwrap_or("Authenticated with GitHub.")
+                .trim()
+                .to_string()
+        } else {
+            "Run `gh auth login` to connect to GitHub.".into()
+        };
+        Ok(GhAvailability { installed: true, authenticated, message })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn workspace_pr_status(id: String, dir_name: String) -> Result<PullRequestStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = load_workspaces().into_iter().find(|w| w.id == id).ok_or("no ws")?;
+        let cwd = repo_cwd(&w, &dir_name)?;
+        let branch = git(&["branch", "--show-current"], &cwd)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if branch.is_empty() {
+            return Ok(PullRequestStatus { branch, ..Default::default() });
+        }
+        let repo = gh_repo_slug(&cwd).map_err(|e| e.to_string())?;
+        let json = match gh(
+            &[
+                "pr", "view",
+                "--json", "title,state,url,number,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefName,baseRefName",
+                "-R", &repo,
+            ],
+            &cwd,
+        ) {
+            Ok(j) => j,
+            Err(e) => {
+                let msg = e.to_string();
+                if gh_err_code(&msg) == Some("no_pr") {
+                    return Ok(PullRequestStatus { found: false, branch, ..Default::default() });
+                }
+                return Err(classify_gh_err(&msg));
+            }
+        };
+        let pr: GhPrViewJson = serde_json::from_str(&json).map_err(|e| format!("parse gh pr view: {e}"))?;
+        let checks_summary = fetch_checks_summary(&cwd, &repo, None).ok();
+        Ok(PullRequestStatus {
+            found: true,
+            branch,
+            number: Some(pr.number),
+            title: Some(pr.title),
+            url: Some(pr.url),
+            state: Some(pr.state),
+            is_draft: Some(pr.is_draft),
+            mergeable: Some(pr.mergeable),
+            merge_state_status: Some(pr.merge_state_status),
+            review_decision: if pr.review_decision.is_empty() { None } else { Some(pr.review_decision) },
+            head_ref_name: Some(pr.head_ref_name),
+            base_ref_name: Some(pr.base_ref_name),
+            checks_summary,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn fetch_checks_summary(cwd: &Path, repo: &str, pr_number: Option<u64>) -> Result<PRChecksSummary, String> {
+    let checks = fetch_pr_checks(cwd, repo, pr_number)?;
+    let mut summary = PRChecksSummary::default();
+    for c in &checks {
+        match c.bucket.as_str() {
+            "pass" => summary.pass += 1,
+            "fail" => summary.fail += 1,
+            "pending" => summary.pending += 1,
+            _ => {}
+        }
+    }
+    Ok(summary)
+}
+
+fn fetch_pr_checks(cwd: &Path, repo: &str, pr_number: Option<u64>) -> Result<Vec<PRCheck>, String> {
+    let mut args = vec![
+        "pr", "checks",
+        "--json", "name,state,bucket,link,startedAt,completedAt,workflow",
+        "-R", repo,
+    ];
+    let num_arg;
+    if let Some(n) = pr_number {
+        num_arg = n.to_string();
+        args.push(&num_arg);
+    }
+    match gh(&args, cwd) {
+        Ok(json) => {
+            let raw: Vec<GhCheckJson> = serde_json::from_str(&json).map_err(|e| format!("parse gh pr checks: {e}"))?;
+            Ok(raw.into_iter().map(|c| PRCheck {
+                name: c.name,
+                state: c.state,
+                bucket: c.bucket,
+                link: c.link,
+                workflow: if c.workflow.is_empty() { None } else { Some(c.workflow) },
+                started_at: if c.started_at.is_empty() { None } else { Some(c.started_at) },
+                completed_at: if c.completed_at.is_empty() { None } else { Some(c.completed_at) },
+            }).collect())
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if gh_err_code(&msg) == Some("no_checks") || gh_err_code(&msg) == Some("no_pr") {
+                Ok(Vec::new())
+            } else {
+                Err(classify_gh_err(&msg))
+            }
+        }
+    }
+}
+
+fn classify_gh_err(msg: &str) -> String {
+    match gh_err_code(msg) {
+        Some("gh_not_found") => "gh_not_found: GitHub CLI (gh) is not installed. Install from https://cli.github.com".into(),
+        Some("gh_not_authenticated") => "gh_not_authenticated: Run `gh auth login` to connect to GitHub.".into(),
+        Some("no_pr") => "no_pr: No pull request found for this branch.".into(),
+        _ => msg.to_string(),
+    }
+}
+
+#[tauri::command]
+async fn workspace_pr_checks(id: String, dir_name: String) -> Result<Vec<PRCheck>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = load_workspaces().into_iter().find(|w| w.id == id).ok_or("no ws")?;
+        let cwd = repo_cwd(&w, &dir_name)?;
+        let repo = gh_repo_slug(&cwd).map_err(|e| e.to_string())?;
+        fetch_pr_checks(&cwd, &repo, None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn workspace_pr_merge(
+    id: String,
+    dir_name: String,
+    strategy: MergeStrategy,
+    delete_branch: Option<bool>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = load_workspaces().into_iter().find(|w| w.id == id).ok_or("no ws")?;
+        let cwd = repo_cwd(&w, &dir_name)?;
+        let repo = gh_repo_slug(&cwd).map_err(|e| e.to_string())?;
+        let flag = match strategy {
+            MergeStrategy::Squash => "--squash",
+            MergeStrategy::Rebase => "--rebase",
+            MergeStrategy::Merge => "--merge",
+        };
+        let mut args = vec!["pr", "merge", flag, "-R", &repo];
+        if delete_branch.unwrap_or(false) {
+            args.push("-d");
+        }
+        gh(&args, &cwd).map(|_| ()).map_err(|e| classify_gh_err(&e.to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Resolve a renderer-supplied path against a workspace root and verify the
 /// result is contained within it. Rejects absolute paths and `..` segments
 /// up front so attempts like `/etc/passwd` or `../../foo` fail loudly
@@ -7257,6 +7606,7 @@ pub fn run() {
             workspace_spotlight_start, workspace_spotlight_stop, workspace_spotlight_resync, workspace_spotlight_status,
             workspace_diff, workspace_files, workspace_list_files_for_finder, workspace_send_diff_to_main,
             workspace_changes, workspace_git_status, workspace_stage, workspace_unstage, workspace_commit, workspace_discard,
+            gh_available, workspace_pr_status, workspace_pr_checks, workspace_pr_merge,
             workspace_file_diff, workspace_file_diff_sides, workspace_file_read, workspace_file_write, workspace_dir_list,
             workspace_path_rename, workspace_path_delete, workspace_reveal_path,
             workspace_rename, project_rename,
@@ -7907,5 +8257,37 @@ mod tests {
         // The branch ref STILL hasn't moved through all of this.
         assert_eq!(git_rev(main, "main"), main_ref_before, "main ref never moved");
         assert_eq!(git_head(main), git_head(&wt), "repo root HEAD == worktree HEAD");
+    }
+
+    #[test]
+    fn parse_github_remote_https() {
+        assert_eq!(
+            parse_github_remote("https://github.com/owner/repo.git"),
+            Some("owner/repo".into())
+        );
+    }
+
+    #[test]
+    fn parse_github_remote_ssh() {
+        assert_eq!(
+            parse_github_remote("git@github.com:owner/repo.git"),
+            Some("owner/repo".into())
+        );
+    }
+
+    #[test]
+    fn parse_github_remote_token_https() {
+        assert_eq!(
+            parse_github_remote("https://x-access-token:secret@github.com/owner/repo"),
+            Some("owner/repo".into())
+        );
+    }
+
+    #[test]
+    fn parse_github_remote_ghe() {
+        assert_eq!(
+            parse_github_remote("https://github.company.com/org/project.git"),
+            Some("org/project".into())
+        );
     }
 }

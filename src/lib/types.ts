@@ -466,6 +466,47 @@ export interface GitStatus {
   repos_changed: number;
 }
 
+// ── GitHub PR (gh CLI) ──
+export interface PRChecksSummary {
+  pass: number;
+  fail: number;
+  pending: number;
+}
+
+export interface PullRequestStatus {
+  found: boolean;
+  branch: string;
+  number?: number;
+  title?: string;
+  url?: string;
+  state?: "OPEN" | "CLOSED" | "MERGED";
+  isDraft?: boolean;
+  mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  mergeStateStatus?: string;
+  reviewDecision?: string;
+  headRefName?: string;
+  baseRefName?: string;
+  checksSummary?: PRChecksSummary;
+}
+
+export interface PRCheck {
+  name: string;
+  state: string;
+  bucket: "pass" | "fail" | "pending" | "skipping" | "cancel";
+  link: string;
+  workflow?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
+export interface GhAvailability {
+  installed: boolean;
+  authenticated: boolean;
+  message: string;
+}
+
+export type PRMergeStrategy = "squash" | "rebase" | "merge";
+
 export interface FileEntry {
   name: string;
   is_dir: boolean;
