@@ -298,9 +298,14 @@ export const terminalStageFile = (wsId: string, src: string) =>
   invoke<string>("terminal_stage_file", { wsId, src });
 export const workspaceFileDiff = (id: string, path: string) => invoke<string>("workspace_file_diff", { id, path });
 export const workspaceFileDiffSides = (id: string, path: string) =>
-  invoke<{ original: string; modified: string; original_exists: boolean; modified_exists: boolean; fp: string }>(
-    "workspace_file_diff_sides", { id, path },
-  );
+  invoke<{
+    original: string; modified: string;
+    original_exists: boolean; modified_exists: boolean;
+    fp: string;
+    is_gitlink?: boolean;
+    gitlink_old?: string;
+    gitlink_new?: string;
+  }>("workspace_file_diff_sides", { id, path });
 export const workspaceFileRead = (id: string, path: string) => invoke<string>("workspace_file_read", { id, path });
 export const workspaceFileWrite = (id: string, path: string, content: string) =>
   invoke<void>("workspace_file_write", { id, path, content });
@@ -320,7 +325,8 @@ export const workspaceRevealPath = (id: string, path: string) =>
   invoke<void>("workspace_reveal_path", { id, path });
 export const workspaceChanges  = (id: string) => invoke<Changes>("workspace_changes", { id });
 // Fork-style staging: staged/unstaged split per repo + stage/unstage/commit.
-export const workspaceGitStatus = (id: string) => invoke<GitStatus>("workspace_git_status", { id });
+export const workspaceGitStatus = (id: string, submoduleMaxDepth?: number) =>
+  invoke<GitStatus>("workspace_git_status", { id, submoduleMaxDepth: submoduleMaxDepth ?? null });
 export const workspaceStage   = (id: string, dirName: string, paths: string[]) =>
   invoke<void>("workspace_stage", { id, dirName, paths });
 export const workspaceUnstage = (id: string, dirName: string, paths: string[]) =>
@@ -329,6 +335,12 @@ export const workspaceCommit  = (id: string, dirName: string, subject: string, b
   invoke<void>("workspace_commit", { id, dirName, subject, body, amend, push });
 export const workspaceDiscard = (id: string, dirName: string, paths: string[]) =>
   invoke<void>("workspace_discard", { id, dirName, paths });
+export const workspaceSubmoduleInit = (id: string, dirName: string) =>
+  invoke<void>("workspace_submodule_init", { id, dirName });
+export const workspaceSubmoduleUpdate = (id: string, dirName: string, init = false) =>
+  invoke<void>("workspace_submodule_update", { id, dirName, init });
+export const workspaceSubmoduleSync = (id: string, dirName: string) =>
+  invoke<void>("workspace_submodule_sync", { id, dirName });
 export const workspaceRunScript= (id: string, which: "setup" | "run" = "run") =>
   invoke<string>("workspace_run_script", { id, which });
 /** Kick off a streaming run. Subscribe to:

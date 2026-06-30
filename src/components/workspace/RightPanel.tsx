@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/Button";
 import { Tip } from "@/components/ui/Tooltip";
 import { AuxTerminal } from "./AuxTerminal";
 import { FileTree } from "./FileTree";
-import { GitPanel } from "./GitPanel";
+import { GitPanel, readSubDepth } from "./GitPanel";
 import { ResizeHandle } from "@/components/ui/ResizeHandle";
 import { useScriptRuns, useRunState, type RunStatus } from "@/store/scriptRuns";
 import { DropdownRoot, DropdownTrigger, DropdownMenu, DropdownItem } from "@/components/ui/Dropdown";
@@ -112,7 +112,7 @@ export function RightPanel() {
   // 4s tick.
   const refreshGit = React.useCallback(() => {
     if (!ws) return;
-    workspaceGitStatus(ws.id).then(setGitStatus).catch(() => {});
+    workspaceGitStatus(ws.id, readSubDepth()).then(setGitStatus).catch(() => {});
   }, [ws?.id]);
   // Clear + reload ONLY on a real workspace switch (ws.id), not on every
   // ws-object re-patch (window refocus, attention/settled updates re-create the
@@ -121,9 +121,9 @@ export function RightPanel() {
   useEffect(() => {
     if (!ws) { setGitStatus(null); return; }
     setGitStatus(null);
-    workspaceGitStatus(ws.id).then(setGitStatus).catch(() => {});
+    workspaceGitStatus(ws.id, readSubDepth()).then(setGitStatus).catch(() => {});
     const id = window.setInterval(() => {
-      workspaceGitStatus(ws.id).then(setGitStatus).catch(() => {});
+      workspaceGitStatus(ws.id, readSubDepth()).then(setGitStatus).catch(() => {});
     }, 4000);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -4158,6 +4158,9 @@ pub struct GitFile {
     /// mark once the agent touches the file again (the fingerprint moves).
     #[serde(default)]
     pub fp: String,
+    /// True when this row is a gitlink (submodule pointer) in the parent repo.
+    #[serde(default)]
+    pub is_submodule_pointer: bool,
 }
 
 /// Cheap working-tree fingerprint for change detection: modification time
@@ -4184,7 +4187,7 @@ pub struct GitRepo {
     /// Display name: host = project name, member = its dir_name.
     pub name: String,
     pub branch: String,
-    /// "host" | "worktree" | "repo_root".
+    /// "host" | "worktree" | "repo_root" | "submodule".
     pub kind: String,
     /// "" for the host repo, the member's dir_name otherwise. Routes
     /// stage/unstage/commit to the right git cwd.
@@ -4198,6 +4201,19 @@ pub struct GitRepo {
     /// prefill the commit form when the user ticks Amend. Empty on an
     /// unborn branch (no commits yet).
     pub last_commit_message: String,
+    /// False when the submodule checkout has not been initialized yet.
+    #[serde(default = "default_true")]
+    pub initialized: bool,
+    /// Parent submodule `dir_name`, empty for top-level submodules.
+    #[serde(default)]
+    pub parent_dir_name: String,
+    /// `.gitmodules` entry name, used by `git submodule` commands.
+    #[serde(default)]
+    pub submodule_name: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -4242,10 +4258,162 @@ fn parse_porcelain_line(line: &str) -> (Option<GitFile>, Option<GitFile>) {
     (staged, unstaged)
 }
 
+/// One git submodule discovered under a workspace (host or composition member).
+#[derive(Clone, Debug)]
+struct SubmoduleInfo {
+    dir_name: String,
+    submodule_name: String,
+    /// Path of the submodule entry relative to its parent git repo.
+    submodule_rel_path: String,
+    path: PathBuf,
+    host_repo_path: PathBuf,
+    parent_dir_name: String,
+    initialized: bool,
+}
+
+fn parse_gitmodules(repo: &Path) -> Vec<(String, String)> {
+    let Ok(out) = git(
+        &["config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"],
+        repo,
+    ) else {
+        return vec![];
+    };
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        let Some((key, path)) = line.split_once('\t').or_else(|| line.split_once(' ')) else {
+            continue;
+        };
+        let name = key
+            .strip_prefix("submodule.")
+            .and_then(|s| s.strip_suffix(".path"))
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        entries.push((name, path.trim().to_string()));
+    }
+    entries
+}
+
+fn is_submodule_initialized(repo: &Path, rel_path: &str) -> bool {
+    match git(&["submodule", "status", "--", rel_path], repo) {
+        Ok(s) => {
+            let t = s.trim();
+            !t.is_empty() && !t.starts_with('-')
+        }
+        Err(_) => repo.join(rel_path).join(".git").exists(),
+    }
+}
+
+fn is_gitlink_path(repo: &Path, rel_path: &str) -> bool {
+    git(&["ls-files", "-s", "--", rel_path], repo)
+        .map(|s| s.trim_start().starts_with("160000"))
+        .unwrap_or(false)
+}
+
+fn discover_submodules_in_repo(
+    host_repo_path: &Path,
+    workspace_prefix: &str,
+    parent_dir_name: &str,
+    composition_dirs: &std::collections::HashSet<String>,
+    max_depth: u32,
+    depth: u32,
+    out: &mut Vec<SubmoduleInfo>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    for (name, rel_path) in parse_gitmodules(host_repo_path) {
+        let dir_name = if workspace_prefix.is_empty() {
+            rel_path.clone()
+        } else {
+            format!("{workspace_prefix}/{rel_path}")
+        };
+        if composition_dirs.contains(&dir_name) {
+            continue;
+        }
+        let checkout = host_repo_path.join(&rel_path);
+        let initialized = is_submodule_initialized(host_repo_path, &rel_path);
+        out.push(SubmoduleInfo {
+            dir_name: dir_name.clone(),
+            submodule_name: name,
+            submodule_rel_path: rel_path.clone(),
+            path: checkout.clone(),
+            host_repo_path: host_repo_path.to_path_buf(),
+            parent_dir_name: parent_dir_name.to_string(),
+            initialized,
+        });
+        if initialized && checkout.is_dir() {
+            discover_submodules_in_repo(
+                &checkout,
+                &dir_name,
+                &dir_name,
+                composition_dirs,
+                max_depth,
+                depth + 1,
+                out,
+            );
+        }
+    }
+}
+
+fn collect_all_submodules(w: &Workspace, max_depth: u32) -> Vec<SubmoduleInfo> {
+    let composition_dirs: std::collections::HashSet<String> =
+        w.composition.iter().map(|m| m.dir_name.clone()).collect();
+    let mut out = Vec::new();
+    discover_submodules_in_repo(
+        Path::new(&w.path),
+        "",
+        "",
+        &composition_dirs,
+        max_depth,
+        0,
+        &mut out,
+    );
+    for m in &w.composition {
+        let mp = Path::new(&m.path);
+        if mp.exists() {
+            discover_submodules_in_repo(
+                mp,
+                &m.dir_name,
+                &m.dir_name,
+                &composition_dirs,
+                max_depth,
+                0,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+fn gitlink_commit_summary(repo: &Path, sha: &str) -> String {
+    if sha.is_empty() {
+        return String::new();
+    }
+    git(
+        &["--no-pager", "log", "-1", "--format=%h %s (%an, %ci)", sha],
+        repo,
+    )
+    .map(|s| s.trim().to_string())
+    .unwrap_or_else(|_| sha.to_string())
+}
+
+fn submodule_host_for(w: &Workspace, dir_name: &str, max_depth: u32) -> Result<(PathBuf, String), String> {
+    collect_all_submodules(w, max_depth)
+        .into_iter()
+        .find(|s| s.dir_name == dir_name)
+        .map(|s| (s.host_repo_path, s.submodule_rel_path))
+        .ok_or_else(|| format!("no submodule '{dir_name}'"))
+}
+
 #[tauri::command]
-async fn workspace_git_status(id: String) -> Result<GitStatus, String> {
+async fn workspace_git_status(id: String, submodule_max_depth: Option<u32>) -> Result<GitStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let w = load_workspaces().into_iter().find(|w| w.id == id).ok_or("no ws")?;
+        let max_depth = submodule_max_depth.unwrap_or(8).clamp(1, 32);
+        let submodules = collect_all_submodules(&w, max_depth);
 
         let branch_of = |p: &Path| -> String {
             git(&["branch", "--show-current"], p).map(|s| s.trim().to_string()).unwrap_or_default()
@@ -4253,29 +4421,51 @@ async fn workspace_git_status(id: String) -> Result<GitStatus, String> {
         let last_msg = |p: &Path| -> String {
             git(&["log", "-1", "--pretty=%B"], p).map(|s| s.trim_end().to_string()).unwrap_or_default()
         };
-        let build = |name: String, dir_name: String, kind: &str, p: &Path| -> GitRepo {
-            // -uall expands untracked DIRECTORIES into their individual files.
-            // Without it git collapses a brand-new folder to a single
-            // "docs/foo/" entry (trailing slash = directory), which the UI
-            // then treats as a file: blank name in the tree, empty diff.
+        let build = |name: String,
+                     dir_name: String,
+                     kind: &str,
+                     p: &Path,
+                     initialized: bool,
+                     parent_dir_name: String,
+                     submodule_name: String,
+                     gitlink_paths: &std::collections::HashSet<String>| -> GitRepo {
             let out = git(&["status", "--porcelain", "-uall"], p).unwrap_or_default();
             let mut staged = Vec::new();
             let mut unstaged = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for line in out.lines() {
                 let (s, u) = parse_porcelain_line(line);
-                // One stat per changed line (the set is small), reused for the
-                // staged + unstaged halves of the same path.
                 let rel = s.as_ref().or(u.as_ref()).map(|f| f.path.clone());
                 let fp = rel.as_deref().map(|r| file_fp(&p.join(r))).unwrap_or_default();
-                if let Some(mut f) = s { f.fp = fp.clone(); seen.insert(f.path.clone()); staged.push(f); }
-                if let Some(mut f) = u { f.fp = fp;          seen.insert(f.path.clone()); unstaged.push(f); }
+                let mark = |mut f: GitFile| {
+                    if gitlink_paths.contains(&f.path) || is_gitlink_path(p, &f.path) {
+                        f.is_submodule_pointer = true;
+                    }
+                    f
+                };
+                if let Some(mut f) = s {
+                    f.fp = fp.clone();
+                    seen.insert(f.path.clone());
+                    staged.push(mark(f));
+                }
+                if let Some(mut f) = u {
+                    f.fp = fp;
+                    seen.insert(f.path.clone());
+                    unstaged.push(mark(f));
+                }
             }
             GitRepo {
-                name, branch: branch_of(p), kind: kind.to_string(), dir_name,
+                name,
+                branch: if initialized { branch_of(p) } else { String::new() },
+                kind: kind.to_string(),
+                dir_name,
                 changed: seen.len(),
-                last_commit_message: last_msg(p),
-                staged, unstaged,
+                last_commit_message: if initialized { last_msg(p) } else { String::new() },
+                initialized,
+                parent_dir_name,
+                submodule_name,
+                staged,
+                unstaged,
             }
         };
 
@@ -4283,7 +4473,21 @@ async fn workspace_git_status(id: String) -> Result<GitStatus, String> {
             .find(|p| p.id == w.project_id)
             .map(|p| p.name)
             .unwrap_or_else(|| w.name.clone());
-        let mut repos = vec![build(host_name, String::new(), "host", Path::new(&w.path))];
+        let host_gitlinks: std::collections::HashSet<String> = submodules
+            .iter()
+            .filter(|s| s.parent_dir_name.is_empty() && s.host_repo_path == Path::new(&w.path))
+            .map(|s| s.submodule_rel_path.clone())
+            .collect();
+        let mut repos = vec![build(
+            host_name,
+            String::new(),
+            "host",
+            Path::new(&w.path),
+            true,
+            String::new(),
+            String::new(),
+            &host_gitlinks,
+        )];
 
         for m in &w.composition {
             let member_path = Path::new(&m.path);
@@ -4292,7 +4496,50 @@ async fn workspace_git_status(id: String) -> Result<GitStatus, String> {
                 MemberMode::Worktree => "worktree",
                 MemberMode::RepoRoot => "repo_root",
             };
-            repos.push(build(m.dir_name.clone(), m.dir_name.clone(), kind, member_path));
+            let member_gitlinks: std::collections::HashSet<String> = submodules
+                .iter()
+                .filter(|s| s.host_repo_path == member_path)
+                .map(|s| s.submodule_rel_path.clone())
+                .collect();
+            repos.push(build(
+                m.dir_name.clone(),
+                m.dir_name.clone(),
+                kind,
+                member_path,
+                true,
+                String::new(),
+                String::new(),
+                &member_gitlinks,
+            ));
+        }
+
+        for sm in &submodules {
+            if sm.initialized {
+                repos.push(build(
+                    sm.dir_name.clone(),
+                    sm.dir_name.clone(),
+                    "submodule",
+                    &sm.path,
+                    true,
+                    sm.parent_dir_name.clone(),
+                    sm.submodule_name.clone(),
+                    &std::collections::HashSet::new(),
+                ));
+            } else {
+                repos.push(GitRepo {
+                    name: sm.dir_name.clone(),
+                    branch: String::new(),
+                    kind: "submodule".into(),
+                    dir_name: sm.dir_name.clone(),
+                    staged: vec![],
+                    unstaged: vec![],
+                    changed: 0,
+                    last_commit_message: String::new(),
+                    initialized: false,
+                    parent_dir_name: sm.parent_dir_name.clone(),
+                    submodule_name: sm.submodule_name.clone(),
+                });
+            }
         }
 
         let total_changed = repos.iter().map(|r| r.changed).sum();
@@ -4304,15 +4551,20 @@ async fn workspace_git_status(id: String) -> Result<GitStatus, String> {
 }
 
 /// Resolve the git cwd for a stage/commit op: the host workspace path
-/// when `dir_name` is empty, otherwise the matching composition member.
+/// when `dir_name` is empty, otherwise the matching composition member
+/// or submodule checkout under the workspace root.
 fn repo_cwd(w: &Workspace, dir_name: &str) -> Result<PathBuf, String> {
     if dir_name.is_empty() {
         return Ok(PathBuf::from(&w.path));
     }
-    w.composition.iter()
-        .find(|m| m.dir_name == dir_name)
-        .map(|m| PathBuf::from(&m.path))
-        .ok_or_else(|| format!("no member repo '{dir_name}'"))
+    if let Some(m) = w.composition.iter().find(|m| m.dir_name == dir_name) {
+        return Ok(PathBuf::from(&m.path));
+    }
+    let p = PathBuf::from(&w.path).join(dir_name);
+    if git(&["rev-parse", "--git-dir"], &p).is_ok() {
+        return Ok(p);
+    }
+    Err(format!("no repo at '{dir_name}'"))
 }
 
 #[tauri::command]
@@ -4405,6 +4657,45 @@ async fn workspace_discard(id: String, dir_name: String, paths: Vec<String>) -> 
             }
         }
         Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn workspace_submodule_init(id: String, dir_name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = load_workspaces().into_iter().find(|w| w.id == id).ok_or("no ws")?;
+        let (host, rel) = submodule_host_for(&w, &dir_name, 16)?;
+        git(&["submodule", "init", "--", &rel], &host).map(|_| ()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn workspace_submodule_update(id: String, dir_name: String, init: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = load_workspaces().into_iter().find(|w| w.id == id).ok_or("no ws")?;
+        let (host, rel) = submodule_host_for(&w, &dir_name, 16)?;
+        let mut args: Vec<&str> = vec!["submodule", "update"];
+        if init {
+            args.push("--init");
+        }
+        args.push("--");
+        args.push(&rel);
+        git(&args, &host).map(|_| ()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn workspace_submodule_sync(id: String, dir_name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = load_workspaces().into_iter().find(|w| w.id == id).ok_or("no ws")?;
+        let (host, rel) = submodule_host_for(&w, &dir_name, 16)?;
+        git(&["submodule", "sync", "--", &rel], &host).map(|_| ()).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4564,28 +4855,109 @@ struct FileDiffSides {
     /// the same fingerprint the Git panel rows use (store/fileViewed.ts).
     #[serde(default)]
     fp: String,
+    /// True when this diff shows a submodule pointer (gitlink) change.
+    #[serde(default)]
+    is_gitlink: bool,
+    /// Human-readable summary of the recorded submodule commit.
+    #[serde(default)]
+    gitlink_old: String,
+    /// Human-readable summary of the current submodule commit.
+    #[serde(default)]
+    gitlink_new: String,
 }
 
-fn resolve_workspace_git_path(w: &Workspace, path: &str) -> Result<(PathBuf, String), String> {
-    if let Some((member, remainder)) = w.composition.iter().find_map(|m| {
+fn resolve_workspace_git_path_depth(w: &Workspace, path: &str, max_depth: u32) -> Result<(PathBuf, String), String> {
+    let mut best_comp: Option<(&WorkspaceMember, &str)> = None;
+    for m in &w.composition {
         if path == m.dir_name {
-            Some((m, ""))
-        } else if let Some(rest) = path.strip_prefix(&format!("{}/", m.dir_name)) {
-            Some((m, rest))
-        } else {
-            None
+            return Err(format!(
+                "diff path must point to a file inside member '{}': {path}",
+                m.dir_name
+            ));
         }
-    }) {
+        if let Some(rest) = path.strip_prefix(&format!("{}/", m.dir_name)) {
+            if best_comp
+                .as_ref()
+                .map(|(bm, _)| m.dir_name.len() > bm.dir_name.len())
+                .unwrap_or(true)
+            {
+                best_comp = Some((m, rest));
+            }
+        }
+    }
+    if let Some((member, remainder)) = best_comp {
         if remainder.is_empty() {
-            return Err(format!("diff path must point to a file inside member '{}': {path}", member.dir_name));
+            return Err(format!(
+                "diff path must point to a file inside member '{}': {path}",
+                member.dir_name
+            ));
         }
         return Ok((PathBuf::from(&member.path), remainder.to_string()));
     }
+
+    let subs = collect_all_submodules(w, max_depth);
+    let mut best_sm: Option<&SubmoduleInfo> = None;
+    let mut best_rest = "";
+    for sm in &subs {
+        if path == sm.dir_name {
+            return Ok((sm.host_repo_path.clone(), sm.submodule_rel_path.clone()));
+        }
+        if let Some(rest) = path.strip_prefix(&format!("{}/", sm.dir_name)) {
+            if best_sm
+                .as_ref()
+                .map(|b| sm.dir_name.len() > b.dir_name.len())
+                .unwrap_or(true)
+            {
+                best_sm = Some(sm);
+                best_rest = rest;
+            }
+        }
+    }
+    if let Some(sm) = best_sm {
+        return Ok((sm.path.clone(), best_rest.to_string()));
+    }
+
     Ok((PathBuf::from(&w.path), path.to_string()))
+}
+
+fn resolve_workspace_git_path(w: &Workspace, path: &str) -> Result<(PathBuf, String), String> {
+    resolve_workspace_git_path_depth(w, path, 16)
 }
 
 fn workspace_file_diff_sides_for_workspace(w: &Workspace, path: &str) -> Result<FileDiffSides, String> {
     let (cwd, rel_path) = resolve_workspace_git_path(w, path)?;
+
+    if is_gitlink_path(&cwd, &rel_path) {
+        let recorded = git(&["ls-tree", "HEAD", &rel_path], &cwd)
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(2).map(|x| x.to_string()))
+            .unwrap_or_default();
+        let index_sha = git(&["rev-parse", &format!(":{rel_path}")], &cwd)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let old_sha = index_sha.unwrap_or(recorded.clone());
+        let sm_path = cwd.join(&rel_path);
+        let new_sha = if sm_path.exists() {
+            git(&["rev-parse", "HEAD"], &sm_path)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let sm_repo = if sm_path.exists() { sm_path.as_path() } else { cwd.as_path() };
+        return Ok(FileDiffSides {
+            original_exists: !old_sha.is_empty(),
+            modified_exists: !new_sha.is_empty(),
+            original: old_sha.clone(),
+            modified: new_sha.clone(),
+            fp: if sm_path.exists() { file_fp(&sm_path) } else { String::new() },
+            is_gitlink: true,
+            gitlink_old: gitlink_commit_summary(sm_repo, &old_sha),
+            gitlink_new: gitlink_commit_summary(sm_repo, &new_sha),
+        });
+    }
+
     // `git show` fails for a path not in HEAD (untracked/added file);
     // read_to_string fails for non-UTF8. Either way the side is
     // unrenderable → exists=false, content "".
@@ -4602,6 +4974,9 @@ fn workspace_file_diff_sides_for_workspace(w: &Workspace, path: &str) -> Result<
         original: original.unwrap_or_default(),
         modified: modified.unwrap_or_default(),
         fp,
+        is_gitlink: false,
+        gitlink_old: String::new(),
+        gitlink_new: String::new(),
     })
 }
 
@@ -7257,6 +7632,7 @@ pub fn run() {
             workspace_spotlight_start, workspace_spotlight_stop, workspace_spotlight_resync, workspace_spotlight_status,
             workspace_diff, workspace_files, workspace_list_files_for_finder, workspace_send_diff_to_main,
             workspace_changes, workspace_git_status, workspace_stage, workspace_unstage, workspace_commit, workspace_discard,
+            workspace_submodule_init, workspace_submodule_update, workspace_submodule_sync,
             workspace_file_diff, workspace_file_diff_sides, workspace_file_read, workspace_file_write, workspace_dir_list,
             workspace_path_rename, workspace_path_delete, workspace_reveal_path,
             workspace_rename, project_rename,

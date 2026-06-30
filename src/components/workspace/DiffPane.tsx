@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { DiffTab, Workspace, GitFile } from "@/lib/types";
 import { workspaceFileDiffSides, workspaceGitStatus } from "@/lib/ipc";
-import { orderedFiles, readView } from "./GitPanel";
+import { orderedFiles, readView, readSubDepth } from "./GitPanel";
 import { Button } from "@/components/ui/Button";
 import { FolderOpen, Columns2, AlignJustify, Eye } from "lucide-react";
 import { useApp } from "@/store/app";
@@ -66,6 +66,7 @@ export function DiffPane({ ws, tab }: { ws: Workspace; tab: DiffTab }) {
   // header's "Viewed" toggle anchors to the same fp the Git panel rows use
   // (GH #42). Empty for a deletion → the toggle is hidden.
   const [fp, setFp] = useState("");
+  const [gitlink, setGitlink] = useState<{ old: string; new: string; oldSha: string; newSha: string } | null>(null);
   const viewed = useIsViewed(ws.id, tab.path, fp);
   const hostRef = useRef<HTMLDivElement>(null);
   // Only one of these is mounted at a time depending on `mode`.
@@ -85,7 +86,7 @@ export function DiffPane({ ws, tab }: { ws: Workspace; tab: DiffTab }) {
     useFileViewed.getState().toggle(ws.id, tab.path, fp);
     if (wasViewed) return; // un-viewing: stay put
     try {
-      const status = await workspaceGitStatus(ws.id);
+      const status = await workspaceGitStatus(ws.id, readSubDepth());
       const seen = useFileViewed.getState().byWs[ws.id] ?? {};
       // Match the sidebar exactly: it shows ONE repo at a time, stacked as
       // Unstaged then Staged, each pane in the active view's render order
@@ -136,8 +137,26 @@ export function DiffPane({ ws, tab }: { ws: Workspace; tab: DiffTab }) {
     let alive = true;
     setErr(null);
     setCommentable(false);
+    setGitlink(null);
     workspaceFileDiffSides(ws.id, tab.path).then(sides => {
       if (!alive || !hostRef.current) return;
+      if (sides.is_gitlink) {
+        setGitlink({
+          oldSha: sides.original,
+          newSha: sides.modified,
+          old: sides.gitlink_old || sides.original,
+          new: sides.gitlink_new || sides.modified,
+        });
+        setOneSided(false);
+        setFp(sides.fp);
+        mergeRef.current?.destroy();
+        mergeRef.current = null;
+        editorRef.current?.destroy();
+        editorRef.current = null;
+        hostRef.current.innerHTML = "";
+        setCommentable(false);
+        return;
+      }
       // Existence flags, not content emptiness — "" is what BOTH a missing
       // side and an empty (or non-UTF8) file serialize to, and a file
       // truncated to 0 bytes still has two real sides to compare.
@@ -321,6 +340,7 @@ export function DiffPane({ ws, tab }: { ws: Workspace; tab: DiffTab }) {
             <button
               type="button"
               title="Unified (inline)"
+              disabled={!!gitlink}
               onClick={() => setModeAndPersist("unified")}
               className={cn(
                 "h-6 rounded-[5px] px-1.5 text-[11.5px] transition-colors",
@@ -371,7 +391,28 @@ export function DiffPane({ ws, tab }: { ws: Workspace; tab: DiffTab }) {
         </div>
       </div>
       {err && <div className="p-4 font-mono text-[12.5px] text-[var(--color-err)]">Error: {err}</div>}
-      {!err && (
+      {!err && gitlink && (
+        <div className="min-h-0 flex-1 overflow-auto p-6">
+          <div className="mb-4 text-[13px] text-[var(--color-fg-dim)]">Submodule pointer change</div>
+          <div className="grid gap-4 md:grid-cols-2">
+            <div className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg-1)] p-4">
+              <div className="mb-2 text-[11px] uppercase tracking-wide text-[var(--color-fg-faint)]">Recorded</div>
+              <div className="font-mono text-[12.5px] text-[var(--color-fg)] break-all">{gitlink.oldSha || "(none)"}</div>
+              {gitlink.old && gitlink.old !== gitlink.oldSha && (
+                <div className="mt-2 text-[12px] text-[var(--color-fg-dim)]">{gitlink.old}</div>
+              )}
+            </div>
+            <div className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg-1)] p-4">
+              <div className="mb-2 text-[11px] uppercase tracking-wide text-[var(--color-fg-faint)]">Current</div>
+              <div className="font-mono text-[12.5px] text-[var(--color-fg)] break-all">{gitlink.newSha || "(none)"}</div>
+              {gitlink.new && gitlink.new !== gitlink.newSha && (
+                <div className="mt-2 text-[12px] text-[var(--color-fg-dim)]">{gitlink.new}</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      {!err && !gitlink && (
         <div
           ref={hostRef}
           data-selectable
