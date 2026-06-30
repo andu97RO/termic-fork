@@ -21,7 +21,7 @@ import {
   ChevronRight, ChevronDown, ArrowDown, ArrowUp, List, ListTree, Rows3, Check, Eye, Search, Trash2, MessageSquare,
 } from "lucide-react";
 import type { Workspace, GitStatus, GitRepo, GitFile } from "@/lib/types";
-import { workspaceStage, workspaceUnstage, workspaceCommit, workspaceDiscard } from "@/lib/ipc";
+import { workspaceStage, workspaceUnstage, workspaceCommit, workspaceDiscard, workspaceSubmoduleInit, workspaceSubmoduleUpdate, workspaceSubmoduleSync } from "@/lib/ipc";
 import { useApp } from "@/store/app";
 import { useUI } from "@/store/ui";
 import { usePrefs } from "@/store/prefs";
@@ -49,6 +49,16 @@ const LS_VIEW   = "gitViewMode";
 const LS_HIDE   = "gitHideUntracked";
 const LS_RATIO  = "gitSplitRatio";
 const LS_PUSH   = "gitPushDefault";
+const LS_SUB_DEPTH = "gitSubmoduleDepth";
+const SUB_DEPTH_OPTIONS = [1, 3, 8, 16] as const;
+
+export function readSubDepth(): number {
+  try {
+    const n = parseInt(localStorage.getItem(LS_SUB_DEPTH) || "", 10);
+    if ((SUB_DEPTH_OPTIONS as readonly number[]).includes(n)) return n;
+  } catch {}
+  return 8;
+}
 
 export function readView(): ViewMode {
   try { const v = localStorage.getItem(LS_VIEW); if (v === "tree" || v === "list" || v === "combined") return v; } catch {}
@@ -101,12 +111,15 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
 
   const repos = status?.repos ?? [];
   const changedRepos = repos.filter(r => r.changed > 0);
-  // Pills show changed repos plus a pinned (just-committed) one, even at 0
-  // changes — so the pill the user committed in stays put. Preserves repo order.
+  const uninitializedSubs = repos.filter(r => r.kind === "submodule" && r.initialized === false);
+  // Pills show changed repos, a pinned (just-committed) one, and uninitialized
+  // submodules (read-only until init).
   const pinnedExists = !!pinnedRepoDir && repos.some(r => r.dir_name === pinnedRepoDir);
-  const visibleRepos = pinnedExists
-    ? repos.filter(r => r.changed > 0 || r.dir_name === pinnedRepoDir)
-    : changedRepos;
+  const visibleRepos = repos.filter(r =>
+    r.changed > 0 ||
+    r.dir_name === pinnedRepoDir ||
+    (r.kind === "submodule" && r.initialized === false),
+  );
 
   // Keep the selection on a repo that actually has changes — the pills only
   // list changed repos now, so an activeRepoDir pointing at a clean repo
@@ -116,9 +129,10 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
   useEffect(() => {
     if (repos.length === 0) return;
     if (pinnedExists && activeRepoDir === pinnedRepoDir) return;
-    const cur = changedRepos.find(r => r.dir_name === activeRepoDir);
+    const cur = changedRepos.find(r => r.dir_name === activeRepoDir)
+      ?? uninitializedSubs.find(r => r.dir_name === activeRepoDir);
     if (cur) return;
-    const next = changedRepos[0] ?? repos[0];
+    const next = changedRepos[0] ?? uninitializedSubs[0] ?? repos[0];
     if (next && next.dir_name !== activeRepoDir) setActiveRepoDir(next.dir_name);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status, activeRepoDir, pinnedExists]);
@@ -133,12 +147,11 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
   const changeView = (v: ViewMode) => { setViewMode(v); persist(LS_VIEW, v); };
   const toggleHide = () => setHideUntracked(h => { const n = !h; persist(LS_HIDE, n ? "1" : "0"); return n; });
 
-  const repo: GitRepo | undefined = repos.find(r => r.dir_name === activeRepoDir) ?? repos[0];
-  // Every group is diffable: the backend's resolve_workspace_git_path runs
-  // git in the group's OWN repo cwd (member.path), so repo_root members
-  // (live checkouts that live outside the wrapper subtree) resolve fine —
-  // safe_workspace_path is checked against that member cwd, not the wrapper.
-  const clickable = !!repo;
+  const repo: GitRepo | undefined = repos.find(r => r.dir_name === activeRepoDir) ?? visibleRepos[0] ?? repos[0];
+  const repoEditable = !!repo && repo.initialized !== false;
+  // Every group is diffable when initialized: the backend's resolve_workspace_git_path
+  // runs git in the group's OWN repo cwd.
+  const clickable = repoEditable;
 
   const filt = (files: GitFile[]) => {
     let out = files;
@@ -344,7 +357,8 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
   if (!status) {
     return <div className="px-3 py-3 text-[13.5px] text-[var(--color-fg-faint)]">Loading…</div>;
   }
-  if (!repo || (status.total_changed === 0 && !pinnedExists)) {
+  const hasVisibleWork = visibleRepos.length > 0 || pinnedExists;
+  if (!repo || (!hasVisibleWork && status.total_changed === 0)) {
     return (
       <div className="px-3 py-3 text-[13.5px] text-[var(--color-fg-faint)]">
         {nonGit
@@ -354,12 +368,38 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
     );
   }
 
+  const repoKindLabel = (r: GitRepo) => {
+    if (r.kind === "submodule") return r.initialized === false ? "submodule (not initialized)" : "submodule";
+    if (r.kind === "worktree") return "composition worktree";
+    if (r.kind === "repo_root") return "composition repo root";
+    return "host repo";
+  };
+
+  const doSubmoduleOp = async (op: "init" | "update" | "sync", init = false) => {
+    if (!repo || repo.kind !== "submodule") return;
+    try {
+      if (op === "init") await workspaceSubmoduleInit(ws.id, repo.dir_name);
+      else if (op === "update") await workspaceSubmoduleUpdate(ws.id, repo.dir_name, init);
+      else await workspaceSubmoduleSync(ws.id, repo.dir_name);
+      pushToast(`Submodule ${op} complete`, "success");
+      refresh();
+    } catch (e) {
+      pushToast(String(e), "error");
+    }
+  };
+
+  const subDepth = readSubDepth();
+  const setSubDepth = (n: number) => {
+    persist(LS_SUB_DEPTH, String(n));
+    refresh();
+  };
+
   // Show repo pills only for repos that actually have changes — even when
   // that's a single repo. Unchanged repos are noise here; the "All files"
   // tab is where you browse repos that aren't currently dirty.
-  const showSubTabs = repos.length > 1 && visibleRepos.length > 0;
+  const showSubTabs = visibleRepos.length > 1;
   const fileWord = stagedCount === 1 ? "File" : "Files";
-  const commitDisabled = committing || !subject.trim() || stagedCount === 0;
+  const commitDisabled = committing || !subject.trim() || stagedCount === 0 || !repoEditable;
   const commitLabel = `Commit ${stagedCount} ${fileWord}${pushDefault ? " and Push" : ""}`;
 
   // ⌘/Ctrl+Enter from either commit field fires the commit button (the
@@ -404,15 +444,19 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
                 const diff = (st.tabs[ws.id] || []).find(t => t.preview && t.type === "diff");
                 if (diff) st.closeTab(ws.id, diff.id);
               }}
-              title={`${r.name} (${r.branch})`}
+              title={`${repoKindLabel(r)}${r.branch ? ` · ${r.branch}` : ""}`}
               className={cn(
                 "flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[12px] transition-colors",
                 r.dir_name === activeRepoDir
                   ? "border-[var(--color-accent)] bg-[var(--color-bg-2)] text-[var(--color-fg)]"
                   : "border-transparent text-[var(--color-fg-dim)] hover:bg-[var(--color-hover)] hover:text-[var(--color-fg)]",
+                r.kind === "submodule" && r.initialized === false && "opacity-80",
               )}
             >
               <span className="truncate max-w-[140px]">{r.name}</span>
+              {r.kind === "submodule" && r.initialized === false && (
+                <span className="text-[10px] text-[var(--color-fg-faint)]">not init</span>
+              )}
               {r.changed > 0 && (
                 <span className="inline-flex h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[var(--color-bg-3)] px-1 text-[10.5px] tabular-nums text-[var(--color-fg-dim)]">
                   {r.changed}
@@ -423,8 +467,23 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
         </div>
       )}
 
-      {/* 2. Toolbar: search + view-mode menu */}
+      {/* 2. Toolbar: search + submodule ops + view-mode menu */}
       <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-[var(--color-border-soft)] px-2">
+        {repo?.kind === "submodule" && (
+          <div className="flex shrink-0 items-center gap-0.5">
+            {repo.initialized === false && (
+              <Button variant="ghost" size="sm" className="h-6 px-1.5 text-[11px]" onClick={() => doSubmoduleOp("init")}>
+                Init
+              </Button>
+            )}
+            <Button variant="ghost" size="sm" className="h-6 px-1.5 text-[11px]" onClick={() => doSubmoduleOp("update", repo.initialized === false)}>
+              Update
+            </Button>
+            <Button variant="ghost" size="sm" className="h-6 px-1.5 text-[11px]" onClick={() => doSubmoduleOp("sync")}>
+              Sync
+            </Button>
+          </div>
+        )}
         <div className="relative flex flex-1 items-center">
           <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[var(--color-fg-faint)]" />
           <input
@@ -450,11 +509,25 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
             <ViewItem label="View as List"          active={viewMode === "list"}     onSelect={() => changeView("list")} />
             <DropdownSeparator />
             <ViewItem label="Hide untracked files" active={hideUntracked} onSelect={toggleHide} />
+            <DropdownSeparator />
+            {SUB_DEPTH_OPTIONS.map(n => (
+              <ViewItem
+                key={n}
+                label={`Submodule depth: ${n}`}
+                active={subDepth === n}
+                onSelect={() => setSubDepth(n)}
+              />
+            ))}
           </DropdownMenu>
         </DropdownRoot>
       </div>
 
       {/* 3-5. Unstaged / handle / Staged */}
+      {!repoEditable ? (
+        <div className="flex flex-1 items-center justify-center px-4 py-6 text-center text-[13px] text-[var(--color-fg-faint)]">
+          Submodule not initialized. Use Init in the toolbar to check it out.
+        </div>
+      ) : (
       <div ref={bodyRef} className="relative flex min-h-0 flex-1 flex-col">
         <Pane
           title="Unstaged" files={unstaged} pane="unstaged" viewMode={viewMode}
@@ -486,8 +559,10 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
           className="min-h-0 flex-1"
         />
       </div>
+      )}
 
       {/* 6. Commit form */}
+      {repoEditable && (
       <div className="flex shrink-0 flex-col gap-1.5 border-t border-[var(--color-border-soft)] p-2">
         <input
           value={subject}
@@ -544,6 +619,7 @@ export function GitPanel({ ws, status, refresh, onOpenDiff, onDoubleClickDiff }:
           </DropdownRoot>
         </div>
       </div>
+      )}
     </div>
   );
 }
@@ -903,14 +979,14 @@ function FileRow({ file, label, depth = 0, pane, selectedKey, stageGlyph, wsId, 
       )}
       // 2px accent bar eats into the left pad; subtract it so glyphs don't shift.
       style={{ paddingLeft: 6 + depth * 12 + 8 - 2 }}
-      title={`${LBL[key] || key}: ${file.path}`}
+      title={file.is_submodule_pointer ? `submodule pointer: ${file.path}` : `${LBL[key] || key}: ${file.path}`}
       onClick={() => onClick(file.path)}
       onDoubleClick={() => onToggle([file.path])}
     >
       <span
         className="inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded px-0.5 text-[10.5px] font-semibold text-black"
-        style={{ background: COL[key] || "var(--color-fg-dim)" }}
-      >{SC[key] || key}</span>
+        style={{ background: file.is_submodule_pointer ? "var(--color-accent-2, var(--color-accent))" : (COL[key] || "var(--color-fg-dim)") }}
+      >{file.is_submodule_pointer ? "S" : (SC[key] || key)}</span>
       <img src={fileIconUrl(label)} alt="" className={cn("h-4 w-4 shrink-0 file-icon", viewed && !selected && "opacity-50")} />
       <span className={cn("truncate flex-1 font-mono text-[12px]", viewed && !selected && "text-[var(--color-fg-faint)] line-through decoration-[var(--color-fg-faint)]/40")}>{label}</span>
       {commentCount > 0 && (

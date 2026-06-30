@@ -444,12 +444,14 @@ export interface GitFile {
    *  deletion. Used to auto-clear a file's "viewed" mark once the agent
    *  touches it again. See store/fileViewed.ts. */
   fp: string;
+  /** True when this row is a gitlink (submodule pointer) in the parent repo. */
+  is_submodule_pointer?: boolean;
 }
 
 export interface GitRepo {
   name: string;
   branch: string;
-  kind: "host" | "worktree" | "repo_root";
+  kind: "host" | "worktree" | "repo_root" | "submodule";
   /** "" for the host repo, the member's dir_name otherwise. */
   dir_name: string;
   staged: GitFile[];
@@ -458,6 +460,12 @@ export interface GitRepo {
   changed: number;
   /** `git log -1 --pretty=%B`, for Amend prefill. */
   last_commit_message: string;
+  /** False when the submodule checkout has not been initialized. */
+  initialized?: boolean;
+  /** Parent submodule dir_name, empty for top-level submodules. */
+  parent_dir_name?: string;
+  /** `.gitmodules` entry name. */
+  submodule_name?: string;
 }
 
 export interface GitStatus {
