@@ -7,7 +7,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Project, ProjectMember, Workspace, CreateWorkspaceArgs, CreateMultiArgs, Settings, DiscoveredRepo,
   ImportableWorktree, CliInfo, ChangeFile, Changes, GitStatus, FileEntry, Agent, RepoConfig,
-  SandboxMode,
+  SandboxMode, PullRequestStatus, PRCheck, GhAvailability, PRMergeStrategy,
 } from "./types";
 import {
   COMPLETION_SOUND_SUPPORTED,
@@ -329,6 +329,16 @@ export const workspaceCommit  = (id: string, dirName: string, subject: string, b
   invoke<void>("workspace_commit", { id, dirName, subject, body, amend, push });
 export const workspaceDiscard = (id: string, dirName: string, paths: string[]) =>
   invoke<void>("workspace_discard", { id, dirName, paths });
+
+// GitHub PR status via gh CLI (no OAuth).
+export const ghAvailable = () => invoke<GhAvailability>("gh_available");
+export const workspacePRStatus = (id: string, dirName = "") =>
+  invoke<PullRequestStatus>("workspace_pr_status", { id, dirName });
+export const workspacePRChecks = (id: string, dirName = "") =>
+  invoke<PRCheck[]>("workspace_pr_checks", { id, dirName });
+export const workspacePRMerge = (id: string, dirName: string, strategy: PRMergeStrategy, deleteBranch?: boolean) =>
+  invoke<void>("workspace_pr_merge", { id, dirName, strategy, deleteBranch: deleteBranch ?? null });
+
 export const workspaceRunScript= (id: string, which: "setup" | "run" = "run") =>
   invoke<string>("workspace_run_script", { id, which });
 /** Kick off a streaming run. Subscribe to:

@@ -11,7 +11,7 @@ import {
   workspaceSpotlightStop, workspaceSpotlightResync,
 } from "@/lib/ipc";
 import { startSpotlight } from "@/lib/spotlight";
-import type { GitStatus, Workspace, WorkspaceMember, Project } from "@/lib/types";
+import type { GitStatus, Workspace, WorkspaceMember, Project, PRChecksSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Play, ChevronDown, ChevronUp, Square, Globe, X, AudioWaveform, RefreshCw, Wrench, Copy, Check, Settings } from "lucide-react";
 import { Button } from "@/components/ui/Button";
@@ -19,6 +19,7 @@ import { Tip } from "@/components/ui/Tooltip";
 import { AuxTerminal } from "./AuxTerminal";
 import { FileTree } from "./FileTree";
 import { GitPanel } from "./GitPanel";
+import { PRPanel } from "./PRPanel";
 import { ResizeHandle } from "@/components/ui/ResizeHandle";
 import { useScriptRuns, useRunState, type RunStatus } from "@/store/scriptRuns";
 import { DropdownRoot, DropdownTrigger, DropdownMenu, DropdownItem } from "@/components/ui/Dropdown";
@@ -40,7 +41,8 @@ export function RightPanel() {
   const addTab = useApp(s => s.addTab);
   const split = useApp(s => !!s.terminalSplit[ws?.id ?? ""]);
   const toggleSplit = useApp(s => s.toggleTerminalSplit);
-  const [view, setView] = useState<"files" | "changes">("files");
+  const [view, setView] = useState<"files" | "changes" | "pr">("files");
+  const [prChecksSummary, setPrChecksSummary] = useState<PRChecksSummary | null>(null);
   // A reveal-in-tree request (editor breadcrumb / locate button) forces the
   // "All files" view so the tree is on screen for FileTree to expand/scroll.
   const revealFile = useApp(s => s.revealFile);
@@ -119,8 +121,9 @@ export function RightPanel() {
   // object) — clearing then flashed the Git panel to "Loading…". The poll and
   // the focus refresh below swap fresh status in WITHOUT clearing.
   useEffect(() => {
-    if (!ws) { setGitStatus(null); return; }
+    if (!ws) { setGitStatus(null); setPrChecksSummary(null); return; }
     setGitStatus(null);
+    setPrChecksSummary(null);
     workspaceGitStatus(ws.id).then(setGitStatus).catch(() => {});
     const id = window.setInterval(() => {
       workspaceGitStatus(ws.id).then(setGitStatus).catch(() => {});
@@ -434,6 +437,9 @@ export function RightPanel() {
         <RTab label="Git" active={view === "changes"} onClick={() => setView("changes")}
           badge={(gitStatus?.total_changed ?? 0) > 0 ? gitStatus!.total_changed : undefined}
           repoBadge={(gitStatus?.repos_changed ?? 0) > 1 ? gitStatus!.repos_changed : undefined} />
+        <RTab label="Pull request" active={view === "pr"} onClick={() => setView("pr")}
+          prFailBadge={prChecksSummary && prChecksSummary.fail > 0 ? prChecksSummary.fail : undefined}
+          prPendingBadge={prChecksSummary && prChecksSummary.fail === 0 && prChecksSummary.pending > 0 ? prChecksSummary.pending : undefined} />
         <div className="flex shrink-0 items-center px-1.5">
           <Tip content="Refresh files and git status" side="bottom">
             <button
@@ -453,7 +459,7 @@ export function RightPanel() {
         <div className="min-h-0 flex-1 overflow-auto py-1">
           <FileTree wsId={ws.id} reloadToken={fileTreeReload + fileTreeNonce + fsRevision} refreshToken={fileTreeReload} />
         </div>
-      ) : (
+      ) : view === "changes" ? (
         <div className="min-h-0 flex-1">
           <GitPanel
             ws={ws}
@@ -466,6 +472,20 @@ export function RightPanel() {
               if (existing) {
                 useApp.getState().persistTab(ws.id, existing.id);
               }
+            }}
+          />
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1">
+          <PRPanel
+            ws={ws}
+            gitStatus={gitStatus}
+            refreshGit={refreshGit}
+            onChecksSummary={setPrChecksSummary}
+            onFocusTerminal={() => {
+              useApp.getState().enableFooterTerm(ws.id);
+              setFootTab("term");
+              setFootCollapsed(false);
             }}
           />
         </div>
@@ -1113,7 +1133,7 @@ function stripAnsi(s: string): string {
     .replace(/[PX^_][\s\S]*?\\/g, "")
     // Stray control bytes (NUL, BEL, BS, SO, SI, etc.) except
     // tab / LF / CR which the renderer wants to preserve.
-    .replace(/[ --]/g, "");
+    .replace(/[--]/g, "");
 }
 
 /** Stream pane: shows live captured stdout/stderr with auto-scroll-to-bottom
@@ -1219,7 +1239,10 @@ function ScriptStream({ wsId, kind, run, hasScript, dismissKey, onStart, onConfi
 // = plain dim text, hover = soft hover. Count appears as plain faint
 // text alongside the label (no accent-colored badge pill) so a "0"
 // reads as informational rather than urgent.
-function RTab({ label, active, badge, repoBadge, onClick }: { label: string; active: boolean; badge?: number; repoBadge?: number; onClick: () => void }) {
+function RTab({ label, active, badge, repoBadge, prFailBadge, prPendingBadge, onClick }: {
+  label: string; active: boolean; badge?: number; repoBadge?: number;
+  prFailBadge?: number; prPendingBadge?: number; onClick: () => void;
+}) {
   return (
     <button
       onClick={onClick}
@@ -1239,6 +1262,23 @@ function RTab({ label, active, badge, repoBadge, onClick }: { label: string; act
           className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--color-ok)] px-1.5 text-[11px] font-semibold leading-none text-black tabular-nums"
         >
           {repoBadge}
+        </span>
+      )}
+      {/* PR checks failing (red) or pending (warn). */}
+      {prFailBadge !== undefined && (
+        <span
+          title={`${prFailBadge} failing checks`}
+          className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--color-err)] px-1.5 text-[11px] font-semibold leading-none text-white tabular-nums"
+        >
+          {prFailBadge}
+        </span>
+      )}
+      {prPendingBadge !== undefined && (
+        <span
+          title={`${prPendingBadge} pending checks`}
+          className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--color-warn)] px-1.5 text-[11px] font-semibold leading-none text-black tabular-nums"
+        >
+          {prPendingBadge}
         </span>
       )}
       {/* Total changed files (accent). */}

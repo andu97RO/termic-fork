@@ -11,6 +11,7 @@ Split pane layout persists across relaunches; TabBar buttons are now split-pane 
 ### Features
 - Split pane layout (tree, ratios, and all pane tabs including shells) is saved and fully restored on relaunch.
 - Both TabBar shortcut buttons now open split panes: split right (Cmd+D) and split below (Shift+Cmd+D). The old bottom-shell toggle is replaced.
+- Pull request panel in the right sidebar: view PR status and CI checks for the current branch, open check runs in the browser, and merge via the GitHub CLI (`gh`).
 
 ### Bug fixes
 - Splitting from the main agent while other panes exist now places the new pane directly adjacent to main, not in the far corner.
