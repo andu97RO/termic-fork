@@ -4,6 +4,11 @@ All notable changes to Termic, newest first. This file is the human-authored
 source of truth: the in-app Update card and the /changelog page on termic.dev
 are generated from it. See the `release` skill for how entries are added.
 
+## [unreleased]
+
+### Features
+- Run panel: the chevron next to Run lists scripts from the repo-root `package.json`. Pick one to run it immediately (npm/pnpm/yarn/bun auto-detected from lockfiles). Does not change your saved run script.
+
 ## [0.17.7] - 2026-07-01
 
 Split pane layout persists across relaunches; TabBar buttons are now split-pane shortcuts.

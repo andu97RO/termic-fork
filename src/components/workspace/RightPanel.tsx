@@ -8,10 +8,10 @@ import { useApp, useActiveWorkspace } from "@/store/app";
 import { useUI } from "@/store/ui";
 import {
   workspaceGitStatus, workspaceRunScriptStream, workspaceStopScript, openPath, repoConfigLoad, repoConfigLoadAt,
-  workspaceSpotlightStop, workspaceSpotlightResync,
+  workspaceSpotlightStop, workspaceSpotlightResync, workspacePackageScripts,
 } from "@/lib/ipc";
 import { startSpotlight } from "@/lib/spotlight";
-import type { GitStatus, Workspace, WorkspaceMember, Project, PRChecksSummary } from "@/lib/types";
+import type { GitStatus, Workspace, WorkspaceMember, Project, PRChecksSummary, PackageScripts } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Play, ChevronDown, ChevronUp, Square, Globe, X, AudioWaveform, RefreshCw, Wrench, Copy, Check, Settings } from "lucide-react";
 import { Button } from "@/components/ui/Button";
@@ -22,7 +22,7 @@ import { GitPanel } from "./GitPanel";
 import { PRPanel } from "./PRPanel";
 import { ResizeHandle } from "@/components/ui/ResizeHandle";
 import { useScriptRuns, useRunState, type RunStatus } from "@/store/scriptRuns";
-import { DropdownRoot, DropdownTrigger, DropdownMenu, DropdownItem } from "@/components/ui/Dropdown";
+import { DropdownRoot, DropdownTrigger, DropdownMenu, DropdownItem, DropdownLabel, DropdownSeparator } from "@/components/ui/Dropdown";
 
 /** Stable key for a composition member's `.termic.yaml` config maps.
  *  Inline members have no project id — key by their repo path (falling
@@ -352,7 +352,7 @@ export function RightPanel() {
   // tab (which the user can close once they're done reading the log).
   // When spotlight is active and kind="run", the Rust side runs the script
   // at project.root_path instead of the worktree path.
-  const startScript = (kind: "setup" | "run") => {
+  const startScript = (kind: "setup" | "run", scriptOverride?: string) => {
     useScriptRuns.getState().start(ws.id, kind, footTarget);
     setFootCollapsed(false);
     // Spotlight: stay on the spotlight tab when starting run so the user
@@ -360,7 +360,7 @@ export function RightPanel() {
     if (kind === "setup") setFootTab("setup");
     else if (!isSpotlighted) setFootTab("run");
     // (when spotlighted + kind=run: stay on spotlight tab)
-    workspaceRunScriptStream(ws.id, kind, footTarget || undefined).catch(err =>
+    workspaceRunScriptStream(ws.id, kind, footTarget || undefined, scriptOverride).catch(err =>
       console.error("workspace_run_script_stream failed:", err));
   };
   const stopScript = (kind: "setup" | "run") => {
@@ -601,6 +601,7 @@ export function RightPanel() {
                   )}
                   <RunToolbar
                     ws={syntheticWs} project={memberProject} yamlPreviewUrl={yamlPreviewUrls[mKey]}
+                    member={footTarget}
                     hasSetup={!!(m?.setup_script?.trim() || yamlSetupScripts[mKey]?.trim())}
                     setupStatus={setupRunState.status} runStatus={runRunState.status}
                     compact={compactToolbar}
@@ -608,6 +609,7 @@ export function RightPanel() {
                     onSetupStop={()  => stopScript("setup")}
                     onRunStart={()   => startScript("run")}
                     onRunStop={()    => stopScript("run")}
+                    onRunNpmScript={(manager, name) => startScript("run", `${manager} run ${name}`)}
                   />
                 </div>
               );
@@ -698,6 +700,7 @@ export function RightPanel() {
           ) : footTab !== "term" && showRunTab ? (
             <RunToolbar
               ws={ws} project={project} yamlPreviewUrl={yamlPreviewUrls[ws.project_id]}
+              member={footTarget}
               hasSetup={!!(project?.setup_script?.trim() || yamlSetupScripts[ws.project_id]?.trim())}
               setupStatus={setupRunState.status} runStatus={runRunState.status}
               compact={compactToolbar}
@@ -705,6 +708,7 @@ export function RightPanel() {
               onSetupStop={()  => stopScript("setup")}
               onRunStart={()   => startScript("run")}
               onRunStop={()    => stopScript("run")}
+              onRunNpmScript={(manager, name) => startScript("run", `${manager} run ${name}`)}
             />
           ) : null}
         </div>
@@ -1006,8 +1010,10 @@ function expandPreviewUrl(project: Project | null, ws: Workspace, yamlUrl = ""):
  *  Setup is one-shot in practice (run at create-time) but kept available for
  *  re-runs after dep bumps or script edits — its output streams into a
  *  transient Setup tab that only appears post-invocation. */
-function RunToolbar({ ws, project, yamlPreviewUrl = "", hasSetup, setupStatus, runStatus, onSetupStart, onSetupStop, onRunStart, onRunStop, compact }: {
+function RunToolbar({ ws, project, yamlPreviewUrl = "", member = "", hasSetup, setupStatus, runStatus, onSetupStart, onSetupStop, onRunStart, onRunStop, onRunNpmScript, compact }: {
   ws: Workspace; project: Project | null; yamlPreviewUrl?: string;
+  /** Composition member dir_name, or "" for host. Drives package.json discovery. */
+  member?: string;
   /** Whether a setup script is configured for this project/member — gates
    *  the Setup button entirely. Projects without setup (e.g. simple
    *  scratch repos) get a tidier toolbar. */
@@ -1016,15 +1022,28 @@ function RunToolbar({ ws, project, yamlPreviewUrl = "", hasSetup, setupStatus, r
   runStatus: "idle" | "running" | "done" | "error";
   onSetupStart: () => void; onSetupStop: () => void;
   onRunStart: () => void; onRunStop: () => void;
+  /** Run a one-off npm-style script from package.json (does not change saved run_script). */
+  onRunNpmScript: (manager: string, name: string) => void;
   /** When the footer is cramped (Terminal tab open, panel narrow),
    *  collapse buttons to icon-only with the label moved to the title.
    *  Saves ~50px per button which is enough to keep everything in the
    *  panel without overflow. */
   compact?: boolean;
 }) {
+  const fileTreeNonce = useUI(s => s.fileTreeNonce);
+  const [packageScripts, setPackageScripts] = useState<PackageScripts>({ manager: "npm", scripts: [] });
+  useEffect(() => {
+    let cancelled = false;
+    workspacePackageScripts(ws.id, member || undefined)
+      .then(ps => { if (!cancelled) setPackageScripts(ps); })
+      .catch(() => { if (!cancelled) setPackageScripts({ manager: "npm", scripts: [] }); });
+    return () => { cancelled = true; };
+  }, [ws.id, member, fileTreeNonce]);
+
   const url = expandPreviewUrl(project, ws, yamlPreviewUrl);
   const setupRunning = setupStatus === "running";
   const runRunning = runStatus === "running";
+  const hasRunMenu = !!project || packageScripts.scripts.length > 0;
   const btnCls = compact ? "h-6 w-6 p-0" : "h-6 gap-1 px-1.5 text-[12px]";
   const stopCls = cn(btnCls, "text-[var(--color-err)] hover:text-[var(--color-err)]");
   // In compact (icon-only) mode the inline label is gone, so the action name
@@ -1046,21 +1065,21 @@ function RunToolbar({ ws, project, yamlPreviewUrl = "", hasSetup, setupStatus, r
               {!compact && <span>Setup</span>}
             </Button>)
       )}
-      {/* Run / Stop, with a chevron split-button menu (Configure for now). */}
+      {/* Run / Stop, with a chevron split-button menu (npm scripts + Configure). */}
       <div className="flex items-center">
         {runRunning
           ? tipWrap("Stop",
-              <Button size="sm" variant="secondary" onClick={onRunStop} className={cn(stopCls, project && "rounded-r-none")}>
+              <Button size="sm" variant="secondary" onClick={onRunStop} className={cn(stopCls, hasRunMenu && "rounded-r-none")}>
                 <Square className="h-3 w-3 fill-current" />
                 {!compact && <span>Stop</span>}
               </Button>)
           : tipWrap("Run",
-              <Button size="sm" variant="secondary" onClick={onRunStart} className={cn(btnCls, project && "rounded-r-none")}>
+              <Button size="sm" variant="secondary" onClick={onRunStart} className={cn(btnCls, hasRunMenu && "rounded-r-none")}>
                 <Play className="h-3 w-3" />
                 {!compact && <span>Run</span>}
               </Button>)
         }
-        {project && (
+        {hasRunMenu && (
           <DropdownRoot>
             <DropdownTrigger asChild>
               <Button size="sm" variant="secondary" title="Run options" className="h-6 rounded-l-none border-l border-[var(--color-border)] px-1">
@@ -1068,10 +1087,29 @@ function RunToolbar({ ws, project, yamlPreviewUrl = "", hasSetup, setupStatus, r
               </Button>
             </DropdownTrigger>
             <DropdownMenu align="end">
-              <DropdownItem onSelect={() => useApp.getState().openSettings("repositories", project.id)}>
-                <Settings className="h-4 w-4" />
-                <span>Configure</span>
-              </DropdownItem>
+              {packageScripts.scripts.length > 0 && (
+                <>
+                  <DropdownLabel>{packageScripts.manager} scripts</DropdownLabel>
+                  {packageScripts.scripts.map(s => (
+                    <DropdownItem
+                      key={s.name}
+                      onSelect={() => onRunNpmScript(packageScripts.manager, s.name)}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium">{s.name}</div>
+                        <div className="truncate font-mono text-[11px] text-[var(--color-fg-faint)]">{s.command}</div>
+                      </div>
+                    </DropdownItem>
+                  ))}
+                </>
+              )}
+              {packageScripts.scripts.length > 0 && project && <DropdownSeparator />}
+              {project && (
+                <DropdownItem onSelect={() => useApp.getState().openSettings("repositories", project.id)}>
+                  <Settings className="h-4 w-4" />
+                  <span>Configure</span>
+                </DropdownItem>
+              )}
             </DropdownMenu>
           </DropdownRoot>
         )}

@@ -20,7 +20,7 @@ Opt-out with both `data-tauri-drag-region="false"` and `WebkitAppRegion: "no-dra
 
 ## Right-panel footer (Setup / Run / Terminal)
 
-Three tabs. Setup + Run stream via `useScriptRuns`. Terminal is opt-in: click `+` → `useApp.enableFooterTerm(wsId)` → AuxTerminal mounts. RunToolbar: Open (expands `project.preview_url` with `$TERMIC_PORT`/`$CONDUCTOR_PORT`/`$PORT`/`$TERMIC_WORKSPACE_NAME`) + Run/Stop (SIGTERMs process group). Default: tab=Run, expanded.
+Three tabs. Setup + Run stream via `useScriptRuns`. Terminal is opt-in: click `+` → `useApp.enableFooterTerm(wsId)` → AuxTerminal mounts. RunToolbar: Open (expands `project.preview_url` with `$TERMIC_PORT`/`$CONDUCTOR_PORT`/`$PORT`/`$TERMIC_WORKSPACE_NAME`) + Run/Stop (SIGTERMs process group). The Run split-button chevron lists `package.json` scripts (auto-detects npm/pnpm/yarn/bun from lockfiles); picking one runs it immediately in the Run tab without changing the saved run script. Default: tab=Run, expanded.
 
 `workspace_archive` sweeps `RUNNING_SCRIPTS` and SIGTERMs each before teardown.
 

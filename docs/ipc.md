@@ -2,10 +2,10 @@
 
 ## Tauri commands
 
-- **Workspaces**: `workspace_create` (async, streams setup via `setup-output://<ws_id>` + `setup-done://<ws_id>`), `workspace_archive`/`workspace_delete` (async, spawn_blocking), `workspace_open_repo`, `workspace_run_script_stream` + `workspace_stop_script` (PIDs in `RUNNING_SCRIPTS`, child has `process_group(0)` for clean SIGTERM tree-kill).
+- **Workspaces**: `workspace_create` (async, streams setup via `setup-output://<ws_id>` + `setup-done://<ws_id>`), `workspace_archive`/`workspace_delete` (async, spawn_blocking), `workspace_open_repo`, `workspace_run_script_stream` + `workspace_stop_script` (PIDs in `RUNNING_SCRIPTS`, child has `process_group(0)` for clean SIGTERM tree-kill). `workspace_package_scripts` (async, spawn_blocking) reads root `package.json` scripts for the run-panel picker.
 - **Git / GitHub PR**: `workspace_git_status`, `workspace_stage`/`workspace_unstage`/`workspace_commit`/`workspace_discard` (async + spawn_blocking). PR panel uses `gh_available`, `workspace_pr_status`, `workspace_pr_checks`, `workspace_pr_merge` (async + spawn_blocking, wraps the `gh` CLI; no OAuth).
 - **PTYs**: `pty_spawn`/`pty_write`/`pty_resize`/`pty_kill`. Emits `pty://<id>` (`PtyChunk { data: Vec<u8> }`) and `pty-exit://<id>` (`PtyExit { code: Option<i32> }`).
-- **Scripts**: emit `script-output://<wsId>:<kind>` (`{ line }`) + `script-done://<wsId>:<kind>` (`{ code, success }`). `kind` in `setup`/`run`.
+- **Scripts**: emit `script-output://<wsId>:<member>:<kind>` (`{ line }`) + `script-done://<wsId>:<member>:<kind>` (`{ code, success }`). `kind` in `setup`/`run`. `<member>` is empty for the host, or a composition member's `dir_name`. `workspace_run_script_stream` accepts optional `script_override` to run a one-off command (e.g. `pnpm run dev`) without changing the saved run script.
 - **Settings/discovery**: `settings_load`/`settings_save`/`agents_save`/`discover_repos`/`detect_clis`/`list_monospace_fonts` (async + spawn_blocking + OnceLock cache — font-kit is 7s synchronous).
 - **Misc**: `notify`, `open_path` (handles URLs via macOS `open`), `home_dir`, `path_exists`, `log_line`.
 
