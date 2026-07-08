@@ -5947,6 +5947,90 @@ async fn workspace_spotlight_resync(id: String, app: AppHandle) -> Result<(), St
 }
 
 
+// ───────────────────────── package.json scripts ─────────────────────────
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct PackageScript {
+    name: String,
+    command: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct PackageScripts {
+    manager: String,
+    scripts: Vec<PackageScript>,
+}
+
+/// Resolve the cwd for setup/run scripts and package.json discovery.
+/// Empty `member` = host workspace path; non-empty = composition member path.
+fn script_cwd_for_member(w: &Workspace, member: Option<&str>) -> Result<PathBuf, String> {
+    let member = member.map(str::trim).filter(|s| !s.is_empty());
+    match member {
+        None => Ok(PathBuf::from(&w.path)),
+        Some(dir) => {
+            let m = w.composition.iter().find(|m| m.dir_name == dir)
+                .ok_or_else(|| format!("no such member: {dir}"))?;
+            Ok(PathBuf::from(&m.path))
+        }
+    }
+}
+
+/// Pick npm/pnpm/yarn/bun from lockfiles at `cwd`. Falls back to npm.
+fn detect_package_manager(cwd: &std::path::Path) -> &'static str {
+    if cwd.join("pnpm-lock.yaml").exists() {
+        "pnpm"
+    } else if cwd.join("yarn.lock").exists() {
+        "yarn"
+    } else if cwd.join("bun.lock").exists() || cwd.join("bun.lockb").exists() {
+        "bun"
+    } else {
+        "npm"
+    }
+}
+
+/// Parse the `scripts` object from a package.json string. Returns an empty
+/// vec on malformed JSON or a missing scripts field.
+fn parse_scripts_from_package_json(text: &str) -> Vec<PackageScript> {
+    let v: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return vec![],
+    };
+    let obj = match v.get("scripts").and_then(|s| s.as_object()) {
+        Some(o) => o,
+        None => return vec![],
+    };
+    let mut scripts: Vec<PackageScript> = obj
+        .iter()
+        .filter_map(|(name, cmd)| {
+            let command = cmd.as_str()?.to_string();
+            Some(PackageScript { name: name.clone(), command })
+        })
+        .collect();
+    scripts.sort_by(|a, b| a.name.cmp(&b.name));
+    scripts
+}
+
+fn read_package_scripts(cwd: &std::path::Path) -> PackageScripts {
+    let manager = detect_package_manager(cwd).to_string();
+    let scripts = match fs::read_to_string(cwd.join("package.json")) {
+        Ok(text) => parse_scripts_from_package_json(&text),
+        Err(_) => vec![],
+    };
+    PackageScripts { manager, scripts }
+}
+
+/// List npm-style scripts from the workspace (or member) root package.json.
+#[tauri::command]
+async fn workspace_package_scripts(id: String, member: Option<String>) -> Result<PackageScripts, String> {
+    let w = load_workspaces().into_iter().find(|w| w.id == id).ok_or("no such ws")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let cwd = script_cwd_for_member(&w, member.as_deref())?;
+        Ok(read_package_scripts(&cwd))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Kick off either the project's setup or run script for a workspace with
 /// live stdout/stderr streaming. Emits:
 ///   script-output://<ws_id>:<kind>  { line: string }
@@ -5960,10 +6044,13 @@ async fn workspace_spotlight_resync(id: String, app: AppHandle) -> Result<(), St
 // this is the host worktree). Non-empty = run a composition member's
 // script with cwd inside that member's dir. The frontend resolves
 // the member by its frozen `dir_name`.
+// `script_override`: when set, runs this bash snippet instead of the
+// configured setup/run script (used for one-off npm script picks).
 fn workspace_run_script_stream(
     id: String,
     kind: String,
     member: Option<String>,
+    script_override: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader};
@@ -6022,6 +6109,13 @@ fn workspace_run_script_stream(
     } else {
         cwd
     };
+
+    let script = script_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or(script);
 
     // Event-channel topic + RUNNING_SCRIPTS key include the member
     // dir so multiple members can run in parallel without colliding.
@@ -7598,7 +7692,7 @@ pub fn run() {
             workspaces_list, workspace_create, workspace_create_multi, workspace_open_repo, workspace_importable_worktrees, workspace_import_worktree, workspace_archive, workspace_set_cli, workspace_set_custom_command, workspace_set_resume_override, workspace_set_sandbox, workspace_set_yolo,
             sandbox_available, sandbox_deny_counts, sandbox_recent_denied_hosts, sandbox_recent_denied_paths, sandbox_access_counts, sandbox_recent_access_hosts, sandbox_recent_access_paths, sandbox_set_monitor_filters, workspace_sandbox_add_allowed_host, workspace_sandbox_add_allowed_path, workspace_sandbox_remove_allowed_path, agent_sandbox_add_allowed_path, agent_sandbox_add_allowed_host, workspace_recent_denials,
             repo_config_load, repo_config_load_at, repo_config_save, repo_config_scaffold, repo_config_add_allowed_host, repo_config_add_allowed_path,
-            workspace_restore, workspace_delete, workspace_run_script, workspace_run_script_stream, workspace_stop_script, workspace_record_spawn, workspace_set_has_history, workspace_set_agent_session_id,
+            workspace_restore, workspace_delete, workspace_run_script, workspace_run_script_stream, workspace_stop_script, workspace_package_scripts, workspace_record_spawn, workspace_set_has_history, workspace_set_agent_session_id,
             workspace_set_tabs, workspace_set_tab_session_id,
             workspace_set_split_layout,
             workspace_set_right_tabs, workspace_set_right_tab_session_id,
@@ -8289,5 +8383,35 @@ mod tests {
             parse_github_remote("https://github.company.com/org/project.git"),
             Some("org/project".into())
         );
+    }
+
+    #[test]
+    fn parse_scripts_from_package_json_sorts_and_extracts() {
+        let json = r#"{
+            "name": "demo",
+            "scripts": { "dev": "vite", "build": "tsc -b && vite build", "test": "vitest" }
+        }"#;
+        let scripts = parse_scripts_from_package_json(json);
+        assert_eq!(scripts.len(), 3);
+        assert_eq!(scripts[0].name, "build");
+        assert_eq!(scripts[0].command, "tsc -b && vite build");
+        assert_eq!(scripts[1].name, "dev");
+        assert_eq!(scripts[2].name, "test");
+    }
+
+    #[test]
+    fn parse_scripts_from_package_json_empty_on_bad_json() {
+        assert!(parse_scripts_from_package_json("{ not json").is_empty());
+        assert!(parse_scripts_from_package_json(r#"{"name":"x"}"#).is_empty());
+    }
+
+    #[test]
+    fn detect_package_manager_from_lockfiles() {
+        let dir = tempdir().unwrap();
+        assert_eq!(detect_package_manager(dir.path()), "npm");
+        fs::write(dir.path().join("yarn.lock"), "").unwrap();
+        assert_eq!(detect_package_manager(dir.path()), "yarn");
+        fs::write(dir.path().join("pnpm-lock.yaml"), "").unwrap();
+        assert_eq!(detect_package_manager(dir.path()), "pnpm");
     }
 }

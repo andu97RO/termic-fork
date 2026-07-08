@@ -660,6 +660,17 @@ export interface EditTab extends BaseTab {
 
 export type Tab = TerminalTab | DiffTab | EditTab;
 
+/** Scripts from a repo-root package.json, discovered for the run panel. */
+export interface PackageScript {
+  name: string;
+  command: string;
+}
+
+export interface PackageScripts {
+  manager: "npm" | "pnpm" | "yarn" | "bun" | string;
+  scripts: PackageScript[];
+}
+
 /** Mirror of `repo_config::RepoConfig` (src-tauri/src/repo_config.rs).
  *  Parsed from the repo-root `.termic.yaml` — committed, team-shared
  *  behavior config (scripts, preview, sandbox allow-lists), also read

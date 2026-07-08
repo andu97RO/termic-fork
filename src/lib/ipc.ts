@@ -7,7 +7,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Project, ProjectMember, Workspace, CreateWorkspaceArgs, CreateMultiArgs, Settings, DiscoveredRepo,
   ImportableWorktree, CliInfo, ChangeFile, Changes, GitStatus, FileEntry, Agent, RepoConfig,
-  SandboxMode, PullRequestStatus, PRCheck, GhAvailability, PRMergeStrategy,
+  SandboxMode,   PullRequestStatus, PRCheck, GhAvailability, PRMergeStrategy,
+  PackageScripts,
 } from "./types";
 import {
   COMPLETION_SOUND_SUPPORTED,
@@ -346,8 +347,20 @@ export const workspaceRunScript= (id: string, which: "setup" | "run" = "run") =>
  *    `script-done://<id>:<member>:<kind>`    (completion)
  *  where `<member>` is empty for the host (single-repo + multi-host
  *  scripts) or the composition member's `dir_name`. */
-export const workspaceRunScriptStream = (id: string, kind: "setup" | "run", member?: string) =>
-  invoke<void>("workspace_run_script_stream", { id, kind, member: member ?? null });
+export const workspacePackageScripts = (id: string, member?: string) =>
+  invoke<PackageScripts>("workspace_package_scripts", { id, member: member ?? null });
+export const workspaceRunScriptStream = (
+  id: string,
+  kind: "setup" | "run",
+  member?: string,
+  scriptOverride?: string,
+) =>
+  invoke<void>("workspace_run_script_stream", {
+    id,
+    kind,
+    member: member ?? null,
+    scriptOverride: scriptOverride ?? null,
+  });
 export const workspaceStopScript = (id: string, kind: "setup" | "run", member?: string) =>
   invoke<void>("workspace_stop_script", { id, kind, member: member ?? null });
 
